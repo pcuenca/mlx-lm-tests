@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """Verify that a model's forward-pass output dtype matches the expected dtype."""
+import argparse
 import json
-import sys
 
 import mlx.core as mx
 from mlx_lm import load
 
 
 def main():
-    if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <model_path> <expected_dtype>", file=sys.stderr)
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description="Verify a model's forward-pass output dtype.")
+    parser.add_argument("model_path")
+    parser.add_argument("expected_dtype")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Pass trust_remote_code=True to mlx_lm.load's "
+                             "tokenizer config. Required for custom-code "
+                             "models — mlx_lm.utils.load (unlike sharded_load) "
+                             "doesn't default this on.")
+    args = parser.parse_args()
 
-    model_path = sys.argv[1]
-    expected_name = sys.argv[2]
-    expected = getattr(mx, expected_name)
+    tokenizer_config = {"trust_remote_code": True} if args.trust_remote_code else None
 
-    model, _ = load(model_path)
+    expected = getattr(mx, args.expected_dtype)
+
+    model, _ = load(args.model_path, tokenizer_config=tokenizer_config)
 
     out = model(mx.array([[1]]))
     mx.eval(out)
@@ -29,7 +36,8 @@ def main():
     print(json.dumps(result, indent=2))
 
     if not result["match"]:
-        print(f"FAIL: output dtype {out.dtype} != {expected_name}", file=sys.stderr)
+        import sys
+        print(f"FAIL: output dtype {out.dtype} != {args.expected_dtype}", file=sys.stderr)
         sys.exit(1)
 
 

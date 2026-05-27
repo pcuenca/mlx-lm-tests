@@ -40,6 +40,11 @@ ARCHIVED_SCRIPTS = [
 
 DEFAULT_RESULTS_REPO = "pcuenca/mlx-lm-tests"
 
+# Canonical bucket holding precomputed CUDA-side reference safetensors.
+# Layout inside the bucket: refs/<repo_id_slug>/numerical.safetensors
+REFERENCES_BUCKET = "pcuenq/cuda-references"
+REFERENCES_PREFIX = "refs"
+
 BASE_GENERATE_PROMPT = (
     "The discovery of gravitational waves in 2015 confirmed a major prediction"
     " of Einstein's general theory of relativity. The implications of this"
@@ -222,6 +227,115 @@ def download_model(repo_id, python):
         log(f"Download warning: {r.stderr[:200]}")
 
 
+def bucket_reference_path(repo_id):
+    """The canonical hf:// URL for a model's reference safetensors."""
+    slug = repo_id.replace("/", "--")
+    return (
+        f"hf://buckets/{REFERENCES_BUCKET}/"
+        f"{REFERENCES_PREFIX}/{slug}/numerical.safetensors"
+    )
+
+
+def bucket_has_reference(repo_id):
+    """Return True if the reference safetensors exists in the canonical bucket."""
+    if shutil.which("hf") is None:
+        return False
+    slug = repo_id.replace("/", "--")
+    r = run_cmd(
+        ["hf", "buckets", "ls",
+         f"{REFERENCES_BUCKET}/{REFERENCES_PREFIX}/{slug}/"],
+        timeout=30,
+    )
+    if r.returncode != 0:
+        return False
+    # Each line is "<size> [<date>] <name>". Check the basename column for
+    # an exact match — substring match would false-positive on siblings
+    # like `numerical.safetensors.bak`.
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if parts and parts[-1] == "numerical.safetensors":
+            return True
+    return False
+
+
+def download_reference(repo_id, work_dir):
+    """Download the precomputed reference safetensors from the bucket.
+
+    Returns the local path on success. Caller should have verified the
+    bucket contents via bucket_has_reference() first — this function will
+    sys.exit() if the download fails, since for trust_remote_code models
+    there's no useful fallback (live transformers won't run on Apple
+    Silicon for models with CUDA-only deps like fla/triton).
+    """
+    slug = repo_id.replace("/", "--")
+    src = bucket_reference_path(repo_id)
+    dst_dir = work_dir / "references" / slug
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / "numerical.safetensors"
+
+    if dst.exists():
+        log(f"Reusing cached reference at {dst}")
+        return str(dst)
+
+    if shutil.which("hf") is None:
+        sys.exit("`hf` CLI not on PATH; cannot download reference safetensors. "
+                 "Install via `uv pip install huggingface_hub[cli]`.")
+
+    log(f"Downloading reference {src} ...")
+    r = run_cmd(["hf", "buckets", "cp", src, str(dst)], timeout=600)
+    if r.returncode != 0 or not dst.exists():
+        sys.exit(f"Reference download failed:\n{r.stderr.strip()}")
+    return str(dst)
+
+
+def print_reference_instructions(manifest_path, manifest, variant):
+    """Regenerate the per-PR capture_cuda_reference.py and print the exact
+    `hf jobs uv run` submission command. Called when trust_remote_code=true
+    but the bucket doesn't yet have a reference for the variant.
+    """
+    from generate_reference_script import (
+        generate_for_manifest, parse_hardware, pick_flavor, run_hf_hardware,
+    )
+
+    repo_id = variant["repo_id"]
+    slug = repo_id.replace("/", "--")
+
+    try:
+        scripts_path, _ = generate_for_manifest(manifest, variant)
+    except RuntimeError as e:
+        sys.exit(f"Cannot generate reference script: {e}")
+
+    flavor = "<flavor>"
+    text, err = run_hf_hardware()
+    if not err:
+        picked = pick_flavor(parse_hardware(text), variant["memory_gb"])
+        if picked:
+            flavor = picked["name"]
+
+    rel_scripts_path = scripts_path.relative_to(TEST_HARNESS_ROOT)
+    print()
+    print("=" * 72)
+    print(f"No reference safetensors found for {repo_id}.")
+    print(f"Expected at: {bucket_reference_path(repo_id)}")
+    print()
+    print("trust_remote_code models need a precomputed reference forward "
+          "pass since their HF reference implementation typically requires "
+          "CUDA-only deps (fla, triton, mamba_ssm, ...).")
+    print()
+    print(f"Generated {rel_scripts_path} — submit on HF Jobs with:")
+    print()
+    print("  hf jobs uv run \\")
+    print(f"    -v hf://buckets/{REFERENCES_BUCKET}:/bucket \\")
+    print("    -e HF_HUB_CACHE=/bucket/hf-cache \\")
+    print(f"    --flavor {flavor} \\")
+    print(f"    {rel_scripts_path} \\")
+    print(f"    --output /bucket/{REFERENCES_PREFIX}/{slug}/numerical.safetensors \\")
+    print("    --trust-remote-code")
+    print()
+    print("Then re-run the harness.")
+    print("=" * 72)
+
+
 # ---------------------------------------------------------------------------
 # Test battery
 # ---------------------------------------------------------------------------
@@ -241,7 +355,8 @@ def run_test(name, args, output_dir, timeout=300):
     return r.returncode == 0
 
 
-def run_battery(variant, python, output_dir, work_dir, quantize):
+def run_battery(variant, python, output_dir, work_dir, quantize,
+                trust_remote_code=False, reference_path=None):
     vtype = variant["type"]
     model = variant["repo_id"]
 
@@ -253,34 +368,43 @@ def run_battery(variant, python, output_dir, work_dir, quantize):
     mlx_generate = str(venv_bin / "mlx_lm.generate")
     mlx_convert = str(venv_bin / "mlx_lm.convert")
 
+    trc_flag = ["--trust-remote-code"] if trust_remote_code else []
+    # Reference-based comparison still loads the MLX side via mlx_lm.load,
+    # which needs trust_remote_code for the tokenizer to avoid an interactive
+    # prompt on stdout. So pass trc_flag through regardless of reference_path.
+    cmp_ref_flag = ["--reference-from", reference_path] if reference_path else []
+    cmp_trc_flag = trc_flag
+
     # Test 1: dtype (run first — fast and decisive)
     run_test("dtype", [
         python, str(HARNESS_DIR / "check_dtype.py"),
-        model, variant["expected_dtype"],
+        model, variant["expected_dtype"], *trc_flag,
     ], output_dir, timeout=300)
 
     # Test 2: generation
     run_test("generate", [
         mlx_generate,
         "--model", model, "--prompt", gen_prompt, "--max-tokens", "200",
+        *trc_flag,
     ], output_dir, timeout=300)
 
     # Test 3: numerical comparison (forward pass)
     run_test("predictions", [
         python, str(HARNESS_DIR / "compare_predictions.py"),
-        model, NUMERICAL_PROMPT,
+        model, NUMERICAL_PROMPT, *cmp_trc_flag, *cmp_ref_flag,
     ], output_dir, timeout=900)
 
     # Test 4: layer-by-layer comparison
     run_test("layers", [
         python, str(HARNESS_DIR / "compare_layers.py"),
-        model, NUMERICAL_PROMPT,
+        model, NUMERICAL_PROMPT, *cmp_trc_flag, *cmp_ref_flag,
     ], output_dir, timeout=900)
 
     # Test 5: long sequence
     run_test("long_sequence", [
         mlx_generate,
         "--model", model, "--prompt", long_prompt, "--max-tokens", "4096",
+        *trc_flag,
     ], output_dir, timeout=1800)
 
     if not quantize:
@@ -294,6 +418,7 @@ def run_battery(variant, python, output_dir, work_dir, quantize):
     ok = run_test("quantize", [
         mlx_convert,
         "--hf-path", model, "-q", "--q-bits", "4", "--mlx-path", quant_dir,
+        *trc_flag,
     ], output_dir, timeout=900)
 
     if not ok:
@@ -301,12 +426,16 @@ def run_battery(variant, python, output_dir, work_dir, quantize):
 
     run_test("quant_dtype", [
         python, str(HARNESS_DIR / "check_dtype.py"),
-        quant_dir, variant["expected_dtype"],
+        quant_dir, variant["expected_dtype"], *trc_flag,
     ], output_dir, timeout=300)
 
+    # The quantized copy in `quant_dir` already includes the local custom-code
+    # files (mlx_lm.convert copies them via trust_remote_code), so generation
+    # off the local path still needs the flag for the tokenizer config.
     run_test("quant_generate", [
         mlx_generate,
         "--model", quant_dir, "--prompt", gen_prompt, "--max-tokens", "200",
+        *trc_flag,
     ], output_dir, timeout=300)
 
 
@@ -621,6 +750,15 @@ def main():
 
     pr_num = manifest["pr"]["number"]
 
+    # Pre-flight: trust_remote_code variants must have a reference in the
+    # canonical bucket. Bail out with copy-paste instructions before doing
+    # any expensive setup (clone, venv, ~200GB model download).
+    if manifest.get("trust_remote_code", False):
+        for variant in manifest["variants"]:
+            if not bucket_has_reference(variant["repo_id"]):
+                print_reference_instructions(args.manifest, manifest, variant)
+                sys.exit(1)
+
     # Resolve the branch to a sha so work and results are tied to a specific commit.
     if args.sha:
         sha = args.sha
@@ -657,6 +795,10 @@ def main():
         mlx_lm_dir = clone_pr(manifest, work_dir, sha)
         python = create_venv(work_dir, mlx_lm_dir)
         quantize = manifest.get("quantize", True)
+        trust_remote_code = manifest.get("trust_remote_code", False)
+        if trust_remote_code:
+            log("trust_remote_code=true — passing --trust-remote-code to "
+                "transformers loads and mlx-lm CLI calls.")
 
         for variant in manifest["variants"]:
             slug = variant["repo_id"].replace("/", "--")
@@ -665,7 +807,17 @@ def main():
 
             log(f"=== {variant['repo_id']} ({variant['type']}) ===")
             download_model(variant["repo_id"], python)
-            run_battery(variant, python, output_dir, work_dir, quantize)
+
+            # Bucket existence pre-checked above for trust_remote_code variants.
+            reference_path = None
+            if trust_remote_code:
+                reference_path = download_reference(variant["repo_id"], work_dir)
+
+            run_battery(
+                variant, python, output_dir, work_dir, quantize,
+                trust_remote_code=trust_remote_code,
+                reference_path=reference_path,
+            )
 
         write_summary(manifest, results_dir, sha)
 
