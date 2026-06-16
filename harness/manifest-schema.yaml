@@ -49,13 +49,19 @@ variants:
 quantize: true
 
 # --- Trust remote code (optional, default: false) ---
-# Set to true if the model is not yet upstream in transformers and only loads
-# via `trust_remote_code=True`.
+# True for models loaded via `trust_remote_code=True`. Implies cuda_reference.
 trust_remote_code: false
 
-# --- Reference forward pass (optional) ---
-# Extra pip dependencies the custom modeling code requires.
-# Used for remote inference on cuda via HF Jobs
+# --- CUDA-side reference forward pass (optional) ---
+# True when the HF reference must be precomputed on CUDA (HF Jobs) and
+# loaded from the bucket instead of run locally. Use for models too big
+# to host locally even when they're in transformers natively.
+cuda_reference: true
+
+# --- Reference forward pass dependencies (optional) ---
+# Extra pip deps for the reference job, *beyond* the base set
+# (accelerate, safetensors, torch, transformers). PyPI names, not import
+# names (e.g. "flash-linear-attention", not "fla").
 extra_pip:
   - flash-linear-attention>=0.5.0
 

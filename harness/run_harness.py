@@ -750,10 +750,14 @@ def main():
 
     pr_num = manifest["pr"]["number"]
 
-    # Pre-flight: trust_remote_code variants must have a reference in the
-    # canonical bucket. Bail out with copy-paste instructions before doing
-    # any expensive setup (clone, venv, ~200GB model download).
-    if manifest.get("trust_remote_code", False):
+    # cuda_reference: source HF ground truth from a precomputed safetensors
+    # in the bucket rather than a live transformers run. Implied by
+    # trust_remote_code (custom-code models always ship CUDA-only deps).
+    trust_remote_code = manifest.get("trust_remote_code", False)
+    cuda_reference = trust_remote_code or manifest.get("cuda_reference", False)
+
+    # Pre-flight bucket check before any expensive setup.
+    if cuda_reference:
         for variant in manifest["variants"]:
             if not bucket_has_reference(variant["repo_id"]):
                 print_reference_instructions(args.manifest, manifest, variant)
@@ -795,10 +799,12 @@ def main():
         mlx_lm_dir = clone_pr(manifest, work_dir, sha)
         python = create_venv(work_dir, mlx_lm_dir)
         quantize = manifest.get("quantize", True)
-        trust_remote_code = manifest.get("trust_remote_code", False)
         if trust_remote_code:
             log("trust_remote_code=true — passing --trust-remote-code to "
                 "transformers loads and mlx-lm CLI calls.")
+        if cuda_reference:
+            log("cuda_reference=true — comparison tests will use precomputed "
+                "safetensors from the bucket instead of running transformers locally.")
 
         for variant in manifest["variants"]:
             slug = variant["repo_id"].replace("/", "--")
@@ -808,9 +814,9 @@ def main():
             log(f"=== {variant['repo_id']} ({variant['type']}) ===")
             download_model(variant["repo_id"], python)
 
-            # Bucket existence pre-checked above for trust_remote_code variants.
+            # Bucket existence pre-checked above for cuda_reference variants.
             reference_path = None
-            if trust_remote_code:
+            if cuda_reference:
                 reference_path = download_reference(variant["repo_id"], work_dir)
 
             run_battery(
