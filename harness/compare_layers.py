@@ -17,6 +17,12 @@ a list and `model.[language_model.]model.norm` is the final norm.
 Usage:
     python compare_layers.py <model_path> [prompt]
     python compare_layers.py <model_path> [prompt] --t-dtype float32
+    python compare_layers.py <model_path> [prompt] --trust-remote-code
+    python compare_layers.py <model_path> --reference-from ref.safetensors
+
+When --reference-from is set, the transformers forward pass is skipped and
+hidden states + logits come from the precomputed safetensors (produced by
+capture_cuda_reference.py). Used when the HF reference can only run on CUDA.
 """
 
 import gc
@@ -89,16 +95,43 @@ def _make_capture(wrapped, sink):
 # Transformers
 # ---------------------------------------------------------------------------
 
-def collect_transformers_states(model_path, input_ids, dtype):
+def load_reference_states(path):
+    """Load reference states from a precomputed safetensors.
+
+    Returns the same shape compare() expects from a live transformers run:
+      [post_layer_0, ..., post_layer_{N-2}, post_norm, logits]
+    plus the input_ids and metadata for cross-checking.
+    """
+    from safetensors import safe_open
+    with safe_open(path, framework="numpy") as f:
+        keys = set(f.keys())
+        metadata = f.metadata() or {}
+        # post_layer_0 .. post_layer_K
+        layer_keys = sorted(
+            (k for k in keys if k.startswith("post_layer_")),
+            key=lambda k: int(k.rsplit("_", 1)[-1]),
+        )
+        states = [f.get_tensor(k) for k in layer_keys]
+        states.append(f.get_tensor("post_norm"))
+        states.append(f.get_tensor("logits"))
+        input_ids = f.get_tensor("input_ids").tolist()
+    return input_ids, states, metadata
+
+
+def collect_transformers_states(model_path, input_ids, dtype, trust_remote_code=False):
     """Return layer outputs as numpy arrays.
 
-    `outputs.hidden_states` layout:
-      - [0] = pre-layer-0 (embedding + pre-processing)
-      - [i] = pre-layer-i = post-layer-(i-1)   for 1 <= i <= N-1
-      - [N] = post-final-norm
+    `outputs.hidden_states` layout (for the common "append-before-layer"
+    convention used by Llama, BailingMoeV2_5, etc.):
+      - [0]               = embedding (input to layer 0)
+      - [i] for 1<=i<=N-1 = input to layer i (= output of layer i-1)
+      - [N]               = post-final-norm
+      - [N+1..]           = optional model-specific extras (e.g. MTP layer
+                            outputs in BailingMoeV2_5)
 
-    We return [post-layer-0, ..., post-layer-(N-2), post-final-norm],
-    i.e., hidden_states[1:].  Length = N.
+    We return [layer_0_out, ..., layer_{N-2}_out, post-final-norm, logits]
+    by slicing hidden_states[1:N+1] explicitly so we skip anything appended
+    after the post-final-norm.
     """
     import torch
     from transformers import AutoModelForCausalLM
@@ -106,17 +139,22 @@ def collect_transformers_states(model_path, input_ids, dtype):
     torch_dtype = getattr(torch, dtype)
     print(f"Loading transformers model (dtype={dtype})...", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
-        model_path, torch_dtype=torch_dtype, device_map="cpu"
+        model_path,
+        torch_dtype=torch_dtype,
+        device_map="cpu",
+        trust_remote_code=trust_remote_code,
     )
 
     inputs = torch.tensor([input_ids], dtype=torch.long)
     with torch.no_grad():
         outputs = model(inputs, output_hidden_states=True)
 
-    # Skip [0] (embedding), take [1:] (layer outputs + post-norm)
-    states = [h[0].float().numpy() for h in outputs.hidden_states[1:]]
+    num_hidden_layers = model.config.num_hidden_layers
+    states = [
+        h[0].float().numpy()
+        for h in outputs.hidden_states[1 : num_hidden_layers + 1]
+    ]
 
-    # Append logits (first batch element, matching hidden states above)
     states.append(outputs.logits[0].float().numpy())
 
     del model, outputs
@@ -128,7 +166,7 @@ def collect_transformers_states(model_path, input_ids, dtype):
 # MLX
 # ---------------------------------------------------------------------------
 
-def collect_mlx_states(model_path, input_ids):
+def collect_mlx_states(model_path, input_ids, trust_remote_code=False):
     """Return (states, dtype_str).
 
     states = [post-layer-0, ..., post-layer-(N-2), post-final-norm, logits].
@@ -139,7 +177,8 @@ def collect_mlx_states(model_path, input_ids):
     from mlx_lm import load
 
     print("Loading MLX model...", flush=True)
-    model, _ = load(model_path)
+    tokenizer_config = {"trust_remote_code": True} if trust_remote_code else None
+    model, _ = load(model_path, tokenizer_config=tokenizer_config)
     inner = _inner(model)
 
     if not hasattr(inner, "layers"):
@@ -251,20 +290,50 @@ def main():
     parser.add_argument("--t-dtype", default=None,
                         help="dtype for the transformers model "
                              "(default: match MLX runtime dtype)")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="Pass trust_remote_code=True when loading the HF "
+                             "model and tokenizer.")
+    parser.add_argument("--reference-from", default=None,
+                        help="Path to a precomputed reference safetensors "
+                             "(produced by capture_cuda_reference.py). When set, "
+                             "skips the live transformers forward pass.")
     args = parser.parse_args()
 
     print(f"Model: {args.model_path}")
     print(f"Prompt: {args.prompt!r}")
+    print(f"trust_remote_code: {args.trust_remote_code}")
+    if args.reference_from:
+        print(f"reference_from: {args.reference_from}")
 
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
-    input_ids = tokenizer.encode(args.prompt)
-    print(f"Token count: {len(input_ids)}")
+    if args.reference_from:
+        ref_input_ids, t_states, ref_meta = load_reference_states(
+            args.reference_from
+        )
+        ref_prompt = ref_meta.get("prompt") if ref_meta else None
+        if ref_prompt is not None and ref_prompt != args.prompt:
+            print("WARNING: Reference prompt does not match the prompt passed "
+                  "to this script. Comparison results will be meaningless.")
+        input_ids = ref_input_ids
+        print(f"Token count: {len(input_ids)} (from reference)")
+        if ref_meta:
+            print(f"Reference metadata: {ref_meta}")
+        mlx_states, mlx_dtype = collect_mlx_states(args.model_path, input_ids, trust_remote_code=args.trust_remote_code)
+        t_dtype = ref_meta.get("compute_dtype", "unknown") if ref_meta else "unknown"
+    else:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.model_path, trust_remote_code=args.trust_remote_code
+        )
+        input_ids = tokenizer.encode(args.prompt)
+        print(f"Token count: {len(input_ids)}")
 
-    # Run MLX first to detect runtime dtype, then match in transformers.
-    mlx_states, mlx_dtype = collect_mlx_states(args.model_path, input_ids)
-    t_dtype = args.t_dtype or mlx_dtype
-    t_states = collect_transformers_states(args.model_path, input_ids, t_dtype)
+        # Run MLX first to detect runtime dtype, then match in transformers.
+        mlx_states, mlx_dtype = collect_mlx_states(args.model_path, input_ids, trust_remote_code=args.trust_remote_code)
+        t_dtype = args.t_dtype or mlx_dtype
+        t_states = collect_transformers_states(
+            args.model_path, input_ids, t_dtype,
+            trust_remote_code=args.trust_remote_code,
+        )
 
     # Both sides: [layer outputs..., post-norm, logits].
     # Number of decoder layers = total - 2 (post-norm + logits).

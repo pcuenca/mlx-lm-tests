@@ -3,47 +3,112 @@
 Side-by-side comparison of transformers vs MLX predictions.
 Includes numerical analysis, tolerance checks, and top-k overlap.
 
-Usage: python compare_predictions.py <model_path> [prompt]
+Two sources for the HF-side reference:
+  - Live forward pass (default): runs transformers locally. Requires the
+    full custom-code stack to be installable + runnable on this machine.
+  - Precomputed safetensors via --reference-from: skips transformers
+    entirely on the HF side, loads tokens + logits from disk. Used when
+    the HF reference can only run on CUDA (e.g. trust_remote_code models
+    with fla / mamba_ssm / triton-only kernels).
+
+Usage:
+    python compare_predictions.py <model_path> [prompt]
+    python compare_predictions.py <model_path> [prompt] --trust-remote-code
+    python compare_predictions.py <model_path> --reference-from ref.safetensors
 """
 
-import sys
+import argparse
 import gc
+
 import numpy as np
-import torch
 import mlx.core as mx
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer
 from mlx_lm import load
 
 
-def compare_predictions(model_path: str, prompt: str = "The"):
-    print("=== TRANSFORMERS vs MLX COMPARISON ===")
-    print(f"Model: {model_path}")
-    print(f"Prompt: '{prompt}'")
-    print()
+def load_hf_reference_from_file(path):
+    """Load (input_ids, logits, metadata) from a precomputed safetensors.
 
-    # Load transformers model
+    The file shape must match what capture_cuda_reference.py writes:
+      - input_ids: int64 [seq_len]
+      - logits:    float32 [seq_len, vocab]
+    Logits are returned with a batch dim added so they match a live
+    transformers forward pass shape [1, seq_len, vocab].
+    """
+    from safetensors import safe_open
+    with safe_open(path, framework="numpy") as f:
+        input_ids = f.get_tensor("input_ids").tolist()
+        logits = f.get_tensor("logits")
+        metadata = f.metadata() or {}
+    return input_ids, logits[None, ...], metadata
+
+
+def collect_hf_live(model_path, prompt, tokenizer, trust_remote_code):
+    """Run a live transformers forward pass and return (tokens, logits)."""
+    import torch
+    from transformers import AutoModelForCausalLM
+
     print("Loading transformers model...")
-    hf_tokenizer = AutoTokenizer.from_pretrained(model_path)
-    hf_model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32)
-    if hf_tokenizer.pad_token is None:
-        hf_tokenizer.pad_token = hf_tokenizer.eos_token
-
-    # Tokenize and forward pass - transformers
-    hf_tokens = hf_tokenizer.encode(prompt)
+    hf_model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        torch_dtype=torch.float32,
+        trust_remote_code=trust_remote_code,
+    )
+    hf_tokens = tokenizer.encode(prompt)
     hf_inputs = torch.tensor([hf_tokens])
     with torch.no_grad():
         hf_outputs = hf_model(hf_inputs)
-        hf_logits = hf_outputs.logits
-
-    hf_logits_np = hf_logits.numpy()
-
-    # Cleanup transformers
+        hf_logits = hf_outputs.logits.numpy()
     del hf_model
     gc.collect()
+    return hf_tokens, hf_logits
+
+
+def compare_predictions(
+    model_path: str,
+    prompt: str = "The",
+    trust_remote_code: bool = False,
+    reference_from: str = None,
+):
+    print("=== TRANSFORMERS vs MLX COMPARISON ===")
+    print(f"Model: {model_path}")
+    print(f"Prompt: '{prompt}'")
+    print(f"trust_remote_code: {trust_remote_code}")
+    if reference_from:
+        print(f"reference_from: {reference_from}")
+    print()
+
+    # Tokenizer is needed in both modes (for top-k pretty-printing and, in
+    # the live mode, to encode the prompt). Cheap to load — even
+    # trust_remote_code tokenizers typically resolve to PreTrainedTokenizerFast.
+    hf_tokenizer = AutoTokenizer.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code
+    )
+    if hf_tokenizer.pad_token is None:
+        hf_tokenizer.pad_token = hf_tokenizer.eos_token
+
+    if reference_from:
+        hf_tokens, hf_logits_np, metadata = load_hf_reference_from_file(
+            reference_from
+        )
+        print(f"Loaded reference: {len(hf_tokens)} tokens, "
+              f"logits shape {hf_logits_np.shape}")
+        if metadata:
+            print(f"Reference metadata: {metadata}")
+        # Sanity: the reference's prompt must match what we're testing against.
+        ref_prompt = metadata.get("prompt")
+        if ref_prompt is not None and ref_prompt != prompt:
+            print("WARNING: Reference prompt does not match the prompt passed "
+                  "to this script. Comparison results will be meaningless.")
+    else:
+        hf_tokens, hf_logits_np = collect_hf_live(
+            model_path, prompt, hf_tokenizer, trust_remote_code,
+        )
 
     # Load MLX model
     print("Loading MLX model...")
-    mlx_model, mlx_tokenizer = load(model_path)
+    mlx_tokenizer_config = {"trust_remote_code": True} if trust_remote_code else None
+    mlx_model, mlx_tokenizer = load(model_path, tokenizer_config=mlx_tokenizer_config)
 
     # Tokenize and forward pass - MLX
     mlx_tokens = mlx_tokenizer.encode(prompt)
@@ -92,9 +157,14 @@ def compare_predictions(model_path: str, prompt: str = "The"):
     hf_last = hf_logits_np[0, -1, :]
     mlx_last = mlx_logits_np[0, -1, :]
 
-    hf_probs = torch.softmax(torch.tensor(hf_last), dim=-1).numpy()
-    mlx_probs = np.exp(mlx_last - mlx_last.max())
-    mlx_probs = mlx_probs / mlx_probs.sum()
+    # Stable softmax in numpy (avoids the torch dep when --reference-from
+    # is set and we never imported torch).
+    def softmax(x):
+        e = np.exp(x - x.max())
+        return e / e.sum()
+
+    hf_probs = softmax(hf_last)
+    mlx_probs = softmax(mlx_last)
 
     # Get sorted top-10 indices
     hf_top_idx = np.argsort(hf_probs)[-10:][::-1]
@@ -161,11 +231,29 @@ def compare_predictions(model_path: str, prompt: str = "The"):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python compare_predictions.py <model_path> [prompt]")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description="Side-by-side transformers vs MLX prediction comparison."
+    )
+    parser.add_argument("model_path")
+    parser.add_argument("prompt", nargs="?", default="The")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Pass trust_remote_code=True when loading the HF tokenizer and "
+             "(in live mode) the HF model.",
+    )
+    parser.add_argument(
+        "--reference-from",
+        default=None,
+        help="Path to a precomputed reference safetensors (produced by "
+             "capture_cuda_reference.py). When set, the HF forward pass is "
+             "skipped — tokens and logits are loaded from the file.",
+    )
+    args = parser.parse_args()
 
-    model_path = sys.argv[1]
-    prompt = sys.argv[2] if len(sys.argv) > 2 else "The"
-
-    results = compare_predictions(model_path, prompt)
+    results = compare_predictions(
+        args.model_path,
+        args.prompt,
+        trust_remote_code=args.trust_remote_code,
+        reference_from=args.reference_from,
+    )
