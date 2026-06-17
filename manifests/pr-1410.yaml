@@ -1,0 +1,38 @@
+version: 1
+pr:
+  number: 1410
+  repo: pcuenca/mlx-lm
+  branch: glm-moe-dsa-indexer-sharing
+model_type: glm_moe_dsa
+variants:
+  - repo_id: zai-org/GLM-5.2-FP8
+    type: instruct
+    memory_gb: 1500
+    expected_dtype: bfloat16
+quantize: true
+trust_remote_code: false
+cuda_reference: true
+notes: >
+  GLM-5.2 (~750B MoE, MLA + DeepSeek Sparse Attention). This PR adds the GLM-5.2
+  novelty: a per-layer DSA indexer schedule with cross-layer top-k sharing
+  (config.indexer_types — "full" layers run their own indexer; "shared" layers
+  reuse the previous full layer's top-k). Things the fixed battery may not cover:
+
+  - Converted from the FP8 checkpoint (e4m3, 128x128 block, weight_scale_inv).
+    mlx-lm dequantizes FP8 -> bf16 on load (deepseek_v32.sanitize), then quantizes
+    to mxfp4. The MLX model is ~368 GB and fits a single 512 GB machine despite the
+    ~1500 GB unquantized (bf16) figure above; memory_gb is the unquantized estimate.
+
+  - The DSA indexer only sparsifies once the sequence exceeds index_topk=2048, so
+    the numerical/per-layer comparison MUST use a >2048-token sequence to exercise
+    the sharing path. Short prompts test only the dense path and will look fine even
+    if the sparse path is wrong.
+
+  - RoPE caveat for the CUDA reference (important): GLM-5.2's indexer uses
+    INTERLEAVED RoPE (config indexer_rope_interleave: true; mlx traditional=True,
+    which this PR keeps). Current upstream transformers' glm_moe_dsa indexer appears
+    to use half-split RoPE (apply_rotary_pos_emb) — a likely regression. If the CUDA
+    reference runs stock transformers, a >2048-token comparison may show a SPURIOUS
+    mismatch where MLX is correct and the reference is wrong. Verify the reference's
+    indexer RoPE before treating a long-context divergence as an MLX bug. MLX was
+    validated here via a 16384-token generation that stayed fully coherent.
