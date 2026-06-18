@@ -12,6 +12,8 @@ variants:
 quantize: true
 trust_remote_code: false
 cuda_reference: true
+extra_pip:
+  - transformers[kernels]==5.12.0
 notes: >
   GLM-5.2 (~750B MoE, MLA + DeepSeek Sparse Attention). This PR adds the GLM-5.2
   novelty: a per-layer DSA indexer schedule with cross-layer top-k sharing
