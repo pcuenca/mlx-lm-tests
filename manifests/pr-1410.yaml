@@ -9,7 +9,8 @@ variants:
     type: instruct
     memory_gb: 1500
     expected_dtype: bfloat16
-quantize: true
+    mlx_test_repo: mlx-community/GLM-5.2-mxfp4
+quantize: false
 trust_remote_code: false
 cuda_reference: true
 extra_pip:

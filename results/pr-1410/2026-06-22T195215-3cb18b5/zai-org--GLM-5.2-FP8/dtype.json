@@ -1,0 +1,6 @@
+{
+  "command": "/Users/pedro/code/bailing_hybrid/mlx-lm-tests/work/pr-1410/3cb18b5/.venv/bin/python /Users/pedro/code/bailing_hybrid/mlx-lm-tests/harness/check_dtype.py mlx-community/GLM-5.2-mxfp4 bfloat16",
+  "exit_code": 0,
+  "stdout": "{\n  \"output_dtype\": \"mlx.core.bfloat16\",\n  \"expected_dtype\": \"mlx.core.bfloat16\",\n  \"match\": true\n}\n",
+  "stderr": "\nFetching 82 files:   0%|          | 0/82 [00:00<?, ?it/s]\nFetching 82 files: 100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 82/82 [00:00<00:00, 2446.21it/s]\n"
+}
