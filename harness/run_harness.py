@@ -248,12 +248,9 @@ def bucket_has_reference(repo_id):
     )
     if r.returncode != 0:
         return False
-    # Each line is "<size> [<date>] <name>". Check the basename column for
-    # an exact match — substring match would false-positive on siblings
-    # like `numerical.safetensors.bak`.
     for line in r.stdout.splitlines():
         parts = line.split()
-        if parts and parts[-1] == "numerical.safetensors":
+        if parts and parts[-1].rsplit("/", 1)[-1] == "numerical.safetensors":
             return True
     return False
 
@@ -356,9 +353,14 @@ def run_test(name, args, output_dir, timeout=300):
 
 
 def run_battery(variant, python, output_dir, work_dir, quantize,
-                trust_remote_code=False, reference_path=None):
+                trust_remote_code=False, reference_path=None,
+                model_path=None):
+    """`model_path` overrides the model location passed to all MLX CLI / test
+    invocations. Defaults to `variant["repo_id"]`. Set by callers when the
+    manifest has `mlx_test_repo` and we should download/test against that
+    instead of the canonical source."""
     vtype = variant["type"]
-    model = variant["repo_id"]
+    model = model_path or variant["repo_id"]
 
     gen_prompt = BASE_GENERATE_PROMPT if vtype == "base" else INSTRUCT_GENERATE_PROMPT
     long_prompt = BASE_LONG_PROMPT if vtype == "base" else INSTRUCT_LONG_PROMPT
@@ -811,8 +813,13 @@ def main():
             output_dir = results_dir / slug
             output_dir.mkdir(parents=True, exist_ok=True)
 
-            log(f"=== {variant['repo_id']} ({variant['type']}) ===")
-            download_model(variant["repo_id"], python)
+            mlx_test_repo = variant.get("mlx_test_repo") or variant["repo_id"]
+            if mlx_test_repo != variant["repo_id"]:
+                log(f"=== {variant['repo_id']} ({variant['type']}) "
+                    f"— testing against {mlx_test_repo} ===")
+            else:
+                log(f"=== {variant['repo_id']} ({variant['type']}) ===")
+            download_model(mlx_test_repo, python)
 
             # Bucket existence pre-checked above for cuda_reference variants.
             reference_path = None
@@ -823,6 +830,7 @@ def main():
                 variant, python, output_dir, work_dir, quantize,
                 trust_remote_code=trust_remote_code,
                 reference_path=reference_path,
+                model_path=mlx_test_repo,
             )
 
         write_summary(manifest, results_dir, sha)

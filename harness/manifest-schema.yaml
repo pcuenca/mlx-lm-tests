@@ -37,6 +37,9 @@ variants:
     # Expected output dtype. Read from config by the skill.
     # The harness verifies both forward-pass output and norm weight dtypes.
     expected_dtype: bfloat16
+    # Optional: a different HF repo to download and run the MLX tests against.
+    # Useful when the canonical model is too big and you want to test a quant.
+    # mlx_test_repo: pcuenq/Olmo-Hybrid-7B-mxfp4
 
   - repo_id: allenai/Olmo-Hybrid-Instruct-DPO-7B
     type: instruct
